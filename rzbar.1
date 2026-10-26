@@ -1,0 +1,101 @@
+.TH RZBAR 1 "2025" "rzbar 1.0" "General Commands Manual"
+.SH NAME
+rzbar \- status bar for the rzwm X11 window manager
+.SH SYNOPSIS
+.B rzbar
+.RB [ \-v | \-\-version ]
+.SH DESCRIPTION
+.B rzbar
+draws one status bar per monitor. It displays a configurable set of workspace
+labels and the output of shell-command modules. The active workspace is
+highlighted independently on each monitor when the window manager publishes the
+.B _RZWM_CURRENT_DESKTOPS
+root window property.
+.PP
+Workspace names are read from
+.B _NET_DESKTOP_NAMES
+unless
+.B workspaces.labels
+is set in the configuration file.
+.SH OPTIONS
+.TP
+.BR \-v ", " \-\-version
+Print version, copyright and license information, then exit.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/rzbar/rzbarc
+Per-user configuration file.
+.TP
+.I $HOME/.config/rzbar/rzbarc
+Per-user configuration file when
+.B XDG_CONFIG_HOME
+is not set.
+.TP
+.I $HOME/.config/rzbarc
+Legacy per-user configuration path.
+.TP
+.I /usr/local/share/rzbarc
+System-wide fallback configuration, installed by
+.BR "make install" .
+.SH CONFIGURATION
+The configuration file consists of
+.I key : value
+lines. Blank lines and lines beginning with
+.B #
+are ignored.
+.PP
+Layout keys are
+.BR bar_position ,
+.BR height ,
+.BR vertical_padding ,
+.BR horizontal_padding ,
+.BR text_padding ,
+.BR border ,
+.BR border_width ,
+.BR background_colour ,
+.BR foreground_colour ,
+.BR border_colour ,
+.B font
+and
+.BR font_size .
+.PP
+Workspace keys are prefixed with
+.BR workspaces. :
+.BR labels ,
+.BR active_background ,
+.BR active_foreground ,
+.BR inactive_background ,
+.BR inactive_foreground ,
+.BR padding_left ,
+.BR padding_right ,
+.BR spacing
+and
+.BR position .
+.PP
+Modules use numbered keys:
+.BR module.N.name ,
+.BR module.N.cmd ,
+.BR module.N.enabled
+and
+.BR module.N.interval .
+See
+.I default_rzbarc
+for a complete example.
+.SH ENVIRONMENT
+.TP
+.B DISPLAY
+The X display to connect to.
+.TP
+.B XDG_CONFIG_HOME
+Overrides the base directory for the per-user configuration.
+.TP
+.B HOME
+Used to find the per-user configuration when
+.B XDG_CONFIG_HOME
+is not set.
+.SH SEE ALSO
+.BR rzwm (1),
+.BR Xinerama (3),
+.BR Xft (3)
+.SH LICENSE
+GNU General Public License v3.
