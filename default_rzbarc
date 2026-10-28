@@ -52,3 +52,8 @@ workspaces.padding_left        : 10
 workspaces.padding_right       : 10
 workspaces.spacing             : 0
 workspaces.position            : left
+
+# system tray
+tray            : true
+tray_position   : right
+tray_monitor    : 0

@@ -16,6 +16,8 @@
 #include "defs.h"
 #include "modules.h"
 
+
+
 void cleanup_resources(void);
 void create_bars(void);
 void draw_bar_into(Drawable draw, int monitor_index);
@@ -26,15 +28,55 @@ char **get_workspace_name(int *count);
 void hdl_dummy(XEvent *xev);
 void hdl_expose(XEvent *xev);
 void hdl_property(XEvent *xev);
+
 void init_defaults(void);
 unsigned long parse_col(const char *hex);
 void run(void);
 void setup(void);
+/* tray */
+void tray_cleanup(void);
+unsigned int tray_get_width(void);
+void tray_update(void);
+int tray_is_monitor(int monitor_index);
 int xft_center_x(const char *s, int area_w, XftFont *f);
 int xft_text_width(const char *s);
 int xft_text_adv_v(const char *s);
 
 #include "parser.h"
+
+/* system tray (XEMBED) support */
+#define TRAY_SPACING 4
+#define SYSTEM_TRAY_REQUEST_DOCK 0
+#define XEMBED_EMBEDDED_NOTIFY 0
+#define XEMBED_WINDOW_ACTIVATE 1
+#define XEMBED_FOCUS_IN 4
+#define XEMBED_MODALITY_ON 10
+#define XEMBED_MAPPED (1 << 0)
+#define XEMBED_WINDOW_DEACTIVATE 2
+#define XEMBED_EMBEDDED_VERSION ((0 << 16) | 0)
+
+typedef struct TrayIcon {
+	Window win;
+	int x, y, w, h;
+	int oldbw;
+	int mapped;
+	struct TrayIcon *next;
+} TrayIcon;
+
+static TrayIcon *tray_icons = NULL;
+static Window tray_window = None;
+static int tray_enabled = 1;
+static int tray_on_left = 0;
+static int tray_monitor_idx = 0;
+
+static Atom atom_net_system_tray = None;
+static Atom atom_net_system_tray_opcode = None;
+static Atom atom_net_system_tray_orientation = None;
+static Atom atom_net_system_tray_orientation_horz = None;
+static Atom atom_xembed = None;
+static Atom atom_xembed_info = None;
+static Atom atom_manager = None;
+static Atom atom_wm_state = None;
 
 EventHandler evtable[LASTEvent];
 XftFont *font;
@@ -51,6 +93,276 @@ int scr;
 XftColor xft_fg, xft_bg;
 XftColor xft_ws_inactive_fg;
 XftColor xft_ws_active_fg;
+
+/* ---------- system tray implementation ---------- */
+
+static void tray_set_wm_state(Window w, long state)
+{
+	long data[] = { state, None };
+	if (atom_wm_state == None) {
+		atom_wm_state = XInternAtom(dpy, "WM_STATE", False);
+	}
+	XChangeProperty(dpy, w, atom_wm_state, atom_wm_state, 32,
+		PropModeReplace, (unsigned char *)data, 2);
+}
+
+static void tray_send_event(Window w, Atom proto, int mask, long d0, long d1, long d2, long d3, long d4)
+{
+	Atom mt;
+	int exists = 1;
+	XEvent ev;
+
+	/* determine message type */
+	if (proto == atom_xembed) {
+		mt = atom_xembed;
+		exists = 1;
+	} else {
+		mt = proto;
+	}
+
+	if (exists) {
+		ev.type = ClientMessage;
+		ev.xclient.window = w;
+		ev.xclient.message_type = mt;
+		ev.xclient.format = 32;
+		ev.xclient.data.l[0] = d0;
+		ev.xclient.data.l[1] = d1;
+		ev.xclient.data.l[2] = d2;
+		ev.xclient.data.l[3] = d3;
+		ev.xclient.data.l[4] = d4;
+		XSendEvent(dpy, w, False, mask, &ev);
+	}
+}
+
+TrayIcon *tray_find_icon(Window w)
+{
+	TrayIcon *i;
+	if (!tray_enabled || !w) return NULL;
+	for (i = tray_icons; i && i->win != w; i = i->next) ;
+	return i;
+}
+
+void tray_remove_icon(TrayIcon *i)
+{
+	TrayIcon **ii;
+	if (!i) return;
+	for (ii = &tray_icons; *ii && *ii != i; ii = &(*ii)->next) ;
+	if (*ii) *ii = i->next;
+	free(i);
+}
+
+void tray_update_icon_geom(TrayIcon *i, int w, int h)
+{
+	int bar_h = config.height;
+	if (!i) return;
+	i->h = bar_h;
+	if (w == h)
+		i->w = bar_h;
+	else if (h == bar_h)
+		i->w = w;
+	else
+		i->w = (int)((float)bar_h * ((float)w / (float)h));
+	if (i->h > bar_h) {
+		if (i->w == i->h)
+			i->w = bar_h;
+		else
+			i->w = (int)((float)bar_h * ((float)i->w / (float)i->h));
+		i->h = bar_h;
+	}
+	if (i->w < 1) i->w = 1;
+	if (i->h < 1) i->h = bar_h;
+}
+
+int tray_is_monitor(int monitor_index)
+{
+	if (!tray_enabled) return 0;
+	if (monitor_index < 0 || monitor_index >= n_monitors) return 0;
+	return monitor_index == tray_monitor_idx;
+}
+
+unsigned int tray_get_width(void)
+{
+	unsigned int w = 0;
+	TrayIcon *i;
+	if (!tray_enabled) return 0;
+	for (i = tray_icons; i; i = i->next) {
+		w += i->w + TRAY_SPACING;
+	}
+	return w ? w + TRAY_SPACING : 0;
+}
+
+void tray_update_icon_state(TrayIcon *i, XPropertyEvent *ev)
+{
+	long flags;
+	int code = 0;
+	Atom type;
+	int format;
+	unsigned long n, after;
+	unsigned char *data = NULL;
+
+	if (!tray_enabled || !i || ev->atom != atom_xembed_info) return;
+	if (XGetWindowProperty(dpy, i->win, atom_xembed_info, 0, 2, False,
+			atom_xembed_info, &type, &format, &n, &after, &data) != Success || !data) {
+		return;
+	}
+	if (n >= 2) {
+		flags = ((long *)data)[1];
+		if (flags & XEMBED_MAPPED && !i->mapped) {
+			i->mapped = 1;
+			code = XEMBED_WINDOW_ACTIVATE;
+			XMapRaised(dpy, i->win);
+			tray_set_wm_state(i->win, NormalState);
+		} else if (!(flags & XEMBED_MAPPED) && i->mapped) {
+			i->mapped = 0;
+			code = XEMBED_WINDOW_DEACTIVATE;
+			XUnmapWindow(dpy, i->win);
+			tray_set_wm_state(i->win, WithdrawnState);
+		}
+	}
+	XFree(data);
+	if (code) {
+		tray_send_event(i->win, atom_xembed, StructureNotifyMask, CurrentTime, code, 0,
+			tray_window, XEMBED_EMBEDDED_VERSION);
+	}
+}
+
+void tray_update(void)
+{
+	XSetWindowAttributes wa;
+	XWindowChanges wc;
+	TrayIcon *i;
+	int mi;
+	int mon_x, mon_y, mon_w, mon_h;
+	int bar_x, bar_y, bar_h, bar_w;
+	int bw;
+	unsigned int w = 0;
+	int x;
+
+	if (!tray_enabled) return;
+
+	tray_enabled = config.tray_enabled;
+	if (!tray_enabled) return;
+
+	tray_on_left = config.tray_on_left;
+	tray_monitor_idx = config.tray_monitor;
+	if (tray_monitor_idx < 0 || tray_monitor_idx >= n_monitors) tray_monitor_idx = 0;
+
+	mi = tray_monitor_idx;
+
+	bw = config.border ? config.border_width : 0;
+
+	mon_x = monitors[mi].x_org;
+	mon_y = monitors[mi].y_org;
+	mon_w = monitors[mi].width;
+	mon_h = monitors[mi].height;
+
+	switch (config.bar_position) {
+		case BAR_POS_TOP:
+			bar_x = mon_x + config.horizontal_padding;
+			bar_y = mon_y + config.vertical_padding;
+			bar_w = mon_w - 2 * config.horizontal_padding - 2 * bw;
+			bar_h = config.height;
+			break;
+		case BAR_POS_BOTTOM:
+			bar_x = mon_x + config.horizontal_padding;
+			bar_y = mon_y + mon_h - config.height - config.vertical_padding - bw;
+			bar_w = mon_w - 2 * config.horizontal_padding - 2 * bw;
+			bar_h = config.height;
+			break;
+		case BAR_POS_LEFT:
+		case BAR_POS_RIGHT:
+		default:
+			/* horizontal strip at bottom for vertical bars */
+			bar_x = mon_x + config.horizontal_padding;
+			bar_y = mon_y + mon_h - config.height - config.vertical_padding - bw;
+			bar_w = mon_w - 2 * config.horizontal_padding - 2 * bw;
+			bar_h = config.height;
+			break;
+	}
+
+	/* compute tray width */
+	for (w = 0, i = tray_icons; i; i = i->next) {
+		w += TRAY_SPACING;
+		i->x = w;
+		w += i->w;
+	}
+	w = w ? w + TRAY_SPACING : 1;
+
+	if (tray_on_left)
+		x = bar_x;
+	else
+		x = bar_x + bar_w - (int)w;
+
+	if (tray_window == None) {
+		tray_window = XCreateSimpleWindow(dpy, root, x, bar_y, w, bar_h, 0, 0,
+			config.background_colour);
+		wa.event_mask = SubstructureNotifyMask | ExposureMask;
+		wa.override_redirect = True;
+		wa.background_pixel = config.background_colour;
+		XSelectInput(dpy, tray_window, SubstructureNotifyMask | ExposureMask);
+		XChangeProperty(dpy, tray_window, atom_net_system_tray_orientation, XA_CARDINAL, 32,
+			PropModeReplace, (unsigned char *)&atom_net_system_tray_orientation_horz, 1);
+		XChangeWindowAttributes(dpy, tray_window, CWEventMask | CWOverrideRedirect | CWBackPixel, &wa);
+		XMapRaised(dpy, tray_window);
+
+		XSetSelectionOwner(dpy, atom_net_system_tray, tray_window, CurrentTime);
+		if (XGetSelectionOwner(dpy, atom_net_system_tray) == tray_window) {
+			tray_send_event(root, atom_manager, StructureNotifyMask, CurrentTime,
+				atom_net_system_tray, tray_window, 0, 0);
+			XSync(dpy, False);
+		} else {
+			fprintf(stderr, "rzbar: unable to obtain system tray selection\n");
+			XDestroyWindow(dpy, tray_window);
+			tray_window = None;
+			return;
+		}
+	}
+
+	/* map and position icons */
+	for (i = tray_icons; i; i = i->next) {
+		wa.background_pixel = config.background_colour;
+		XChangeWindowAttributes(dpy, i->win, CWBackPixel, &wa);
+		XMapRaised(dpy, i->win);
+		XMoveResizeWindow(dpy, i->win, i->x, (bar_h - i->h) / 2, i->w, i->h);
+	}
+
+	/* recompute width for window sizing */
+	for (w = 0, i = tray_icons; i; i = i->next) w += TRAY_SPACING + i->w;
+	w = w ? w + TRAY_SPACING : 1;
+	if (tray_on_left)
+		x = bar_x;
+	else
+		x = bar_x + bar_w - (int)w;
+
+	XMoveResizeWindow(dpy, tray_window, x, bar_y, w, bar_h);
+	wc.x = x; wc.y = bar_y; wc.width = w; wc.height = bar_h;
+	wc.stack_mode = Above;
+	XConfigureWindow(dpy, tray_window, CWX | CWY | CWWidth | CWHeight | CWStackMode, &wc);
+	XMapWindow(dpy, tray_window);
+	XMapSubwindows(dpy, tray_window);
+
+	/* background */
+	XSetForeground(dpy, gc, config.background_colour);
+	XFillRectangle(dpy, tray_window, gc, 0, 0, w, bar_h);
+	XSync(dpy, False);
+}
+
+void tray_cleanup(void)
+{
+	TrayIcon *i, *next;
+	if (tray_window != None && dpy) {
+		XUnmapWindow(dpy, tray_window);
+		XDestroyWindow(dpy, tray_window);
+		tray_window = None;
+	}
+	for (i = tray_icons; i; i = next) {
+		next = i->next;
+		free(i);
+	}
+	tray_icons = NULL;
+}
+
+/* ---------- end tray ---------- */
 
 void cleanup_resources(void)
 {
@@ -86,6 +398,7 @@ void cleanup_resources(void)
 	if (gc) {
 		XFreeGC(dpy, gc);
 	}
+	tray_cleanup();
 	if (dpy) {
 		XCloseDisplay(dpy);
 	}
@@ -444,6 +757,14 @@ void draw_bar_into(Drawable draw, int monitor_index)
 
 	unsigned text_y = (h + font->ascent - font->descent) / 2;
 
+	/* reserve space for system tray on the right */
+	if (tray_enabled && tray_is_monitor(monitor_index)) {
+		int tw = (int)tray_get_width();
+		if (tw > 0 && w > tw) {
+			w -= tw;
+		}
+	}
+
 	/* measure workspace segment width */
 	int ws_segment_width = 0;
 	if (labels) {
@@ -623,6 +944,96 @@ char **get_workspace_name(int *count)
 	return NULL;
 }
 
+void hdl_client_message(XEvent *xev)
+{
+	XClientMessageEvent *cme = &xev->xclient;
+
+	if (tray_enabled && tray_window != None && cme->window == tray_window &&
+		cme->message_type == atom_net_system_tray_opcode) {
+		if (cme->data.l[1] == SYSTEM_TRAY_REQUEST_DOCK) {
+			Window iconwin = (Window)cme->data.l[2];
+			XWindowAttributes wa;
+			TrayIcon *ic;
+
+			if (!iconwin) return;
+
+			if (!(ic = calloc(1, sizeof(TrayIcon)))) return;
+
+			if (!XGetWindowAttributes(dpy, iconwin, &wa)) {
+				wa.width = config.height;
+				wa.height = config.height;
+				wa.border_width = 0;
+			}
+
+			ic->win = iconwin;
+			ic->x = ic->y = 0;
+			ic->w = wa.width;
+			ic->h = wa.height;
+			ic->oldbw = wa.border_width;
+			ic->mapped = 1;
+			tray_update_icon_geom(ic, wa.width, wa.height);
+
+			ic->next = tray_icons;
+			tray_icons = ic;
+
+			XAddToSaveSet(dpy, iconwin);
+			XSelectInput(dpy, iconwin, StructureNotifyMask | PropertyChangeMask | ResizeRedirectMask);
+			XReparentWindow(dpy, iconwin, tray_window, 0, 0);
+
+			XSetWindowBackground(dpy, iconwin, config.background_colour);
+
+			tray_send_event(iconwin, atom_xembed, StructureNotifyMask, CurrentTime,
+				XEMBED_EMBEDDED_NOTIFY, 0, tray_window, XEMBED_EMBEDDED_VERSION);
+			tray_send_event(iconwin, atom_xembed, StructureNotifyMask, CurrentTime,
+				XEMBED_FOCUS_IN, 0, tray_window, XEMBED_EMBEDDED_VERSION);
+			tray_send_event(iconwin, atom_xembed, StructureNotifyMask, CurrentTime,
+				XEMBED_WINDOW_ACTIVATE, 0, tray_window, XEMBED_EMBEDDED_VERSION);
+			tray_send_event(iconwin, atom_xembed, StructureNotifyMask, CurrentTime,
+				XEMBED_MODALITY_ON, 0, tray_window, XEMBED_EMBEDDED_VERSION);
+
+			XSync(dpy, False);
+
+			tray_update();
+			redraw_monitor(tray_monitor_idx);
+		}
+		return;
+	}
+}
+
+void hdl_destroy_notify(XEvent *xev)
+{
+	Window w = xev->xdestroywindow.window;
+	TrayIcon *ic = tray_find_icon(w);
+	if (ic) {
+		tray_remove_icon(ic);
+		tray_update();
+		if (tray_monitor_idx >= 0 && tray_monitor_idx < n_monitors)
+			redraw_monitor(tray_monitor_idx);
+	}
+}
+
+void hdl_unmap_notify(XEvent *xev)
+{
+	TrayIcon *ic = tray_find_icon(xev->xunmap.window);
+	if (ic) {
+		XMapRaised(dpy, ic->win);
+		tray_update();
+	}
+}
+
+void hdl_resize_request(XEvent *xev)
+{
+	XResizeRequestEvent *ev = &xev->xresizerequest;
+	TrayIcon *ic = tray_find_icon(ev->window);
+	if (ic) {
+		tray_update_icon_geom(ic, ev->width, ev->height);
+		tray_update();
+		if (tray_monitor_idx >= 0 && tray_monitor_idx < n_monitors)
+			redraw_monitor(tray_monitor_idx);
+	}
+}
+
+
 void hdl_dummy(XEvent *xev)
 {
 	(void)xev;
@@ -630,8 +1041,14 @@ void hdl_dummy(XEvent *xev)
 
 void hdl_expose(XEvent *xev)
 {
+	if (tray_enabled && tray_window != None && xev->xexpose.window == tray_window) {
+		tray_update();
+		return;
+	}
 	int idx = find_window_monitor(xev->xexpose.window);
-	redraw_monitor(idx);
+	if (idx >= 0 && idx < n_monitors) {
+		redraw_monitor(idx);
+	}
 }
 
 void hdl_property(XEvent *xev)
@@ -639,6 +1056,19 @@ void hdl_property(XEvent *xev)
 	Atom current = XInternAtom(dpy, "_NET_CURRENT_DESKTOP", False);
 	Atom per_monitor = XInternAtom(dpy, "_RZWM_CURRENT_DESKTOPS", False);
 	Atom names = XInternAtom(dpy, "_NET_DESKTOP_NAMES", False);
+
+	TrayIcon *ic = tray_find_icon(xev->xproperty.window);
+	if (ic) {
+		if (xev->xproperty.atom == XA_WM_NORMAL_HINTS) {
+			/* not strictly needed */
+		} else {
+			tray_update_icon_state(ic, &xev->xproperty);
+		}
+		tray_update();
+		if (tray_monitor_idx >= 0 && tray_monitor_idx < n_monitors)
+			redraw_monitor(tray_monitor_idx);
+		return;
+	}
 
 	if (xev->xproperty.atom == current || xev->xproperty.atom == per_monitor ||
 		xev->xproperty.atom == names) {
@@ -679,6 +1109,11 @@ void init_defaults(void)
 	config.ws_pad_right = 5;
 	config.ws_spacing = 10;
 	config.ws_position = WS_POS_LEFT;
+
+	/* system tray defaults */
+	config.tray_enabled = 1;
+	config.tray_on_left = 0;
+	config.tray_monitor = 0;
 }
 
 
@@ -739,13 +1174,33 @@ void setup(void)
 	}
 	evtable[Expose] = hdl_expose;
 	evtable[PropertyNotify] = hdl_property;
-	XSelectInput(dpy, root, PropertyChangeMask);
+	evtable[ClientMessage] = hdl_client_message;
+	evtable[DestroyNotify] = hdl_destroy_notify;
+	evtable[UnmapNotify] = hdl_unmap_notify;
+	evtable[ResizeRequest] = hdl_resize_request;
+	XSelectInput(dpy, root, PropertyChangeMask | StructureNotifyMask);
 
 	init_defaults();
 	char *cfgpath = get_config_path();
 	parse_config(cfgpath, &config);
 	free(cfgpath);
+
+	/* intern tray atoms */
+	atom_net_system_tray = XInternAtom(dpy, "_NET_SYSTEM_TRAY_S0", False);
+	atom_net_system_tray_opcode = XInternAtom(dpy, "_NET_SYSTEM_TRAY_OPCODE", False);
+	atom_net_system_tray_orientation = XInternAtom(dpy, "_NET_SYSTEM_TRAY_ORIENTATION", False);
+	atom_net_system_tray_orientation_horz = XInternAtom(dpy, "_NET_SYSTEM_TRAY_ORIENTATION_HORZ", False);
+	atom_xembed = XInternAtom(dpy, "_XEMBED", False);
+	atom_xembed_info = XInternAtom(dpy, "_XEMBED_INFO", False);
+	atom_manager = XInternAtom(dpy, "MANAGER", False);
+	atom_wm_state = XInternAtom(dpy, "WM_STATE", False);
+
+	tray_enabled = config.tray_enabled;
+	tray_on_left = config.tray_on_left;
+	tray_monitor_idx = config.tray_monitor;
+
 	create_bars();
+	tray_update();
 }
 
 int xft_center_x(const char *s, int area_w, XftFont *f)
@@ -792,6 +1247,8 @@ int xft_text_adv_v(const char *s)
 
 	return adv;
 }
+
+
 
 int main(int ac, char **av)
 {

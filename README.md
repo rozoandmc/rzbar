@@ -96,6 +96,18 @@ The fields are `name`, `cmd` (or `command`), `enabled` and `interval` (or
 `refresh_interval`). Only the first line of output is used; additional lines
 are joined with a space.
 
+## System tray
+
+rzbar can host a system tray (notification area) on one monitor:
+
+| Key                | Description                                      |
+|--------------------|--------------------------------------------------|
+| `tray`             | Enable the system tray (`true`/`false`)           |
+| `tray_position`    | `left` or `right` (default `right`)               |
+| `tray_monitor`     | Monitor index hosting the tray (default `0`)      |
+
+Tray icons are embedded with the XEMBED protocol.
+
 ## Per-monitor workspaces
 
 `rzbar` reads `_RZWM_CURRENT_DESKTOPS` from the root window. The property is a
