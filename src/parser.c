@@ -274,27 +274,6 @@ void parse_config(const char *filepath, Config *cfg)
 				cfg->font_size = sz;
 			}
 		}
-		else if (!strcmp(key, "tray") || !strcmp(key, "tray_enabled") ||
-			!strcmp(key, "system_tray") || !strcmp(key, "show_systray") ||
-			!strcmp(key, "systray")) {
-			cfg->tray_enabled = (!strcmp(value, "true") || !strcmp(value, "1") ||
-				!strcasecmp(value, "yes") || !strcasecmp(value, "on"));
-		}
-		else if (!strcmp(key, "tray_on_left")) {
-			cfg->tray_on_left = (!strcmp(value, "true") || !strcmp(value, "1") ||
-				!strcasecmp(value, "yes") || !strcasecmp(value, "on"));
-		}
-		else if (!strcmp(key, "tray_position")) {
-			if (!strcasecmp(value, "left")) {
-				cfg->tray_on_left = 1;
-			} else {
-				cfg->tray_on_left = 0;
-			}
-		}
-		else if (!strcmp(key, "tray_monitor")) {
-			int m = atoi(value);
-			if (m >= 0) cfg->tray_monitor = m;
-		}
 	}
 	fclose(fp);
 }

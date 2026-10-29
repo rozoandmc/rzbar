@@ -63,11 +63,6 @@ typedef struct Config {
 	int ws_pad_right;
 	int ws_spacing;
 	WorkspacePosition ws_position;
-
-	/* system tray */
-	int tray_enabled;
-	int tray_on_left;
-	int tray_monitor;
 } Config;
 
 typedef void (*EventHandler)(XEvent *);
