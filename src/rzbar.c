@@ -599,6 +599,7 @@ int get_current_workspace(int monitor_index)
 
 char **get_workspace_name(int *count)
 {
+	*count = 0;
 	Atom at = XInternAtom(dpy, "_NET_DESKTOP_NAMES", False);
 	Atom utf8 = XInternAtom(dpy, "UTF8_STRING", False);
 	Atom ret_type;
@@ -606,20 +607,51 @@ char **get_workspace_name(int *count)
 	unsigned long n, after;
 	unsigned char *data = NULL;
 	if (XGetWindowProperty(dpy, root, at, 0, (~0L), False, utf8,
-		&ret_type, &fmt, &n, &after, &data) == Success && data) {
-		char **names = NULL;
-		int idx = 0;
-		char *p = (char *)data;
-		while (p < (char *)data + n && idx < MAX_MONITORS) {
-			names = realloc(names, (idx + 1) * sizeof *names);
-			names[idx++] = strdup(p);
-			p += strlen(p) + 1;
+		&ret_type, &fmt, &n, &after, &data) != Success || !data || fmt != 8 || n == 0) {
+		if (data) {
+			XFree(data);
 		}
-		XFree(data);
-		*count = idx;
-		return names;
+		return NULL;
 	}
-	*count = 0;
+
+	char *end = (char *)data + n;
+	char *p = (char *)data;
+	char **names = NULL;
+	int idx = 0;
+	while (p < end && idx < MAX_MONITORS) {
+		char *nul = memchr(p, '\0', (size_t)(end - p));
+		if (!nul) {
+			break;
+		}
+
+		char **tmp = realloc(names, (size_t)(idx + 1) * sizeof *names);
+		if (!tmp) {
+			goto fail;
+		}
+		names = tmp;
+
+		char *name = strndup(p, (size_t)(nul - p));
+		if (!name) {
+			goto fail;
+		}
+		names[idx++] = name;
+		p = nul + 1;
+	}
+
+	XFree(data);
+	if (idx == 0) {
+		free(names);
+		return NULL;
+	}
+	*count = idx;
+	return names;
+
+fail:
+	for (int i = 0; i < idx; i++) {
+		free(names[i]);
+	}
+	free(names);
+	XFree(data);
 	return NULL;
 }
 
